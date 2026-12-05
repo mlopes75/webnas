@@ -15,6 +15,10 @@ import 'crypto_p2p_service.dart';
 @JS('JSON.parse')
 external web.RTCConfiguration _parseRtcConfig(String jsonStr);
 
+@JS('navigator.wakeLock.request')
+external JSPromise<JSAny> _requestWakeLock(String type);
+
+
 class WebNasP2pService extends ChangeNotifier {
   static const int _chunkSize = 16 * 1024;
   static const int maxTentativasPin = 3;
@@ -71,6 +75,11 @@ class WebNasP2pService extends ChangeNotifier {
       pin: pin,
       roomId: roomId,
     );
+    try {
+      await _requestWakeLock('screen').toDart;
+      debugPrint('[Energia] Wake Lock ativo — PC não vai suspender.');
+    } catch (_) {}
+
     await _ligarMqtt();
     _setStatus('A aguardar telemóvel (2FA ativo)...', online: false);
   }
@@ -86,15 +95,20 @@ class WebNasP2pService extends ChangeNotifier {
     _setStatus('A autenticar e procurar PC...', online: false);
 
     await _enviarSinal({'type': 'join'});
+    _iniciarTentativasReconexaoCliente();
+  }
+
+  void _iniciarTentativasReconexaoCliente() {
     _joinRetryTimer?.cancel();
     _joinRetryTimer = Timer.periodic(const Duration(seconds: 3), (t) {
-      if (conectado || _peer != null) {
+      if (conectado) {
         t.cancel();
-      } else {
+      } else if (_peer == null) {
         _enviarSinal({'type': 'join'});
       }
     });
   }
+
 
   Future<void> _ligarMqtt() async {
     const brokers = [
@@ -282,8 +296,20 @@ class WebNasP2pService extends ChangeNotifier {
       debugPrint('[WebRTC Nativo] state -> $st');
       if (st == 'connected') {
         _setStatus('Conectado P2P (2FA + AES-256)', online: true);
-      } else if (st == 'failed' || st == 'disconnected') {
-        _setStatus('Ligação perdida', online: false);
+      } else if (st == 'failed' || st == 'disconnected' || st == 'closed') {
+        _channel?.close();
+        _peer?.close();
+        _channel = null;
+        _peer = null;
+        if (isHost && !bloqueadoPorSeguranca) {
+          _setStatus(
+            'Telemóvel desligado — A aguardar nova ligação...',
+            online: false,
+          );
+        } else {
+          _setStatus('Ligação perdida — A tentar religar...', online: false);
+          _iniciarTentativasReconexaoCliente();
+        }
       }
     }.toJS;
 
@@ -470,6 +496,11 @@ final rawData = event.data;
 
     int offset = 0;
     while (offset < bytes.length) {
+      if (_channel == null || _channel!.readyState != 'open') break;
+      if ((_channel!.bufferedAmount) > 512 * 1024) {
+        await Future.delayed(const Duration(milliseconds: 20));
+        continue;
+      }
       final end = min(offset + _chunkSize, bytes.length);
       final chunk = bytes.sublist(offset, end);
       final encryptedChunk = await _crypto!.cifrarBytes(chunk);
@@ -479,6 +510,7 @@ final rawData = event.data;
       notifyListeners();
       await Future.delayed(const Duration(milliseconds: 2));
     }
+
 
     ficheiroEmTransferencia = null;
     transferenciaProgresso = 0.0;
@@ -520,19 +552,23 @@ final rawData = event.data;
       }
 
       if (isHost && _rxAction == 'upload') {
-        await BrowserFsInterop.escreverFicheiro(
-          _rootDirHandle!,
-          _rxTargetPath,
-          _rxFileName!,
-          totalBytes,
-        );
-        final itens =
-        await BrowserFsInterop.listarItens(_rootDirHandle!, _rxTargetPath);
-        _enviarJson({
-          'cmd': 'list_res',
-          'path': _rxTargetPath,
-          'itens': itens.map((e) => e.toMap()).toList(),
-        });
+        try {
+          await BrowserFsInterop.escreverFicheiro(
+            _rootDirHandle!,
+            _rxTargetPath,
+            _rxFileName!,
+            totalBytes,
+          );
+          final itens =
+          await BrowserFsInterop.listarItens(_rootDirHandle!, _rxTargetPath);
+          _enviarJson({
+            'cmd': 'list_res',
+            'path': _rxTargetPath,
+            'itens': itens.map((e) => e.toMap()).toList(),
+          });
+        } catch (e) {
+          debugPrint('[Upload Host] Erro ao gravar ficheiro: $e');
+        }
       } else if (!isHost) {
         final blob = web.Blob(
           [totalBytes.toJS].toJS,

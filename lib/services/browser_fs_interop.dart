@@ -4,7 +4,10 @@ import 'package:web/web.dart' as web;
 import '../models/disco_item.dart';
 
 @JS('window.showDirectoryPicker')
-external JSPromise<web.FileSystemDirectoryHandle> _showDirectoryPicker();
+external JSPromise<web.FileSystemDirectoryHandle> _showDirectoryPicker([
+  JSAny? options,
+]);
+
 
 extension type _DirHandleExt(web.FileSystemDirectoryHandle _) implements web.FileSystemDirectoryHandle {
   external JSAny values();
@@ -21,8 +24,10 @@ extension type _IteratorResult(JSObject _) implements JSObject {
 
 class BrowserFsInterop {
   static Future<web.FileSystemDirectoryHandle> selecionarPasta() async {
-    return await _showDirectoryPicker().toDart;
+    final opts = {'mode': 'readwrite'}.jsify();
+    return await _showDirectoryPicker(opts).toDart;
   }
+
 
   static Future<web.FileSystemDirectoryHandle> _resolverSubpasta(
       web.FileSystemDirectoryHandle raiz,
