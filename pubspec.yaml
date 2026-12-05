@@ -1,0 +1,35 @@
+name: webnas
+description: Disco virtual ponto-a-ponto encriptado no navegador via WebRTC.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  web: ^1.1.0
+  flutter_webrtc: ^0.12.12
+  mqtt_client: ^10.5.1
+  cryptography: ^2.7.0
+  qr_flutter: ^4.1.0
+  file_picker: ^8.1.4
+  file_saver: ^0.2.14
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.3
+
+flutter_launcher_icons:
+  image_path: "assets/icon.png"
+  web:
+    generate: true
+    image_path: "assets/icon.png"
+    background_color: "#090D16"
+    theme_color: "#10B981"
+
+flutter:
+  uses-material-design: true
