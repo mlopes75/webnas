@@ -9,8 +9,6 @@ import 'package:web/web.dart' as web;
 import 'services/browser_fs_interop.dart';
 import 'services/crypto_p2p_service.dart';
 import 'services/webnas_p2p_service.dart';
-import 'models/disco_item.dart';
-
 
 void main() {
   runApp(const WebNasApp());
@@ -96,81 +94,79 @@ class _HomeScreenState extends State<HomeScreen> {
     _hostPinCtrl.text = (100000 + rng.nextInt(900000)).toString();
   }
 
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
   Future<void> _iniciarComoHost() async {
     final pin = _hostPinCtrl.text.trim();
     if (pin.length < 4) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Define um PIN com pelo menos 4 caracteres.'),
-        ),
-      );
+      _snack('Define um PIN com pelo menos 4 caracteres.');
       return;
     }
 
+    web.FileSystemDirectoryHandle dirHandle;
     try {
-      final dirHandle = await BrowserFsInterop.selecionarPasta();
-      // Se ativou o Disco Virtual (Linux/antiX) e está vazio, oferece escolha imediata
-      if (BrowserFsInterop.usandoStoragePrivado && mounted) {
-        final existentes = await BrowserFsInterop.listarItens(dirHandle, []);
-        if (existentes.isEmpty && mounted) {
-          final acao = await showDialog<String>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('Disco Virtual (Linux)'),
-              content: const Text(
-                'O teu navegador Linux bloqueou o acesso direto às pastas do sistema.\n'
-                    'Queres escolher ficheiros ou uma pasta do computador para partilhar agora?',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx, 'pular'),
-                  child: const Text('Abrir Vazio'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => Navigator.pop(ctx, 'ficheiros'),
-                  icon: const Icon(Icons.upload_file),
-                  label: const Text('Ficheiros'),
-                ),
-                FilledButton.icon(
-                  onPressed: () => Navigator.pop(ctx, 'pasta'),
-                  icon: const Icon(Icons.folder_open),
-                  label: const Text('Escolher Pasta'),
-                ),
-              ],
-            ),
-          );
-
-          if (acao == 'ficheiros') {
-            await BrowserFsInterop.importarFicheirosParaDisco(dirHandle, []);
-          } else if (acao == 'pasta') {
-            await BrowserFsInterop.importarPastaParaDisco(dirHandle, []);
-          }
-        }
+      dirHandle = await BrowserFsInterop.selecionarPasta();
+    } on SeletorIndisponivel catch (e) {
+      if (!mounted) return;
+      if (!e.podeSerCancelamento) {
+        // Ex.: SecurityError ao escolher uma pasta de sistema no Windows
+        // (Documentos, Ambiente de trabalho, raiz do disco...).
+        _snack('Não foi possível usar essa pasta: ${e.detalhe}\n'
+            'Escolhe uma subpasta normal.');
+        return;
       }
-
-      final rng = Random.secure();
-      final roomId = 'nas-${rng.nextInt(99999999).toRadixString(36)}';
-      final sessionKey = CryptoP2pService.gerarChaveSessao();
-
-      if (!mounted) return;
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => HostActiveScreen(
-            dirHandle: dirHandle,
-            roomId: roomId,
-            sessionKey: sessionKey,
-            pin: pin,
+      final usarPrivado = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Seletor de pasta não abriu'),
+          content: const Text(
+            'Cancelaste a seleção ou o navegador não conseguiu abrir o '
+                'seletor (acontece no antiX/Linux).\n\n'
+                'Queres usar o armazenamento privado do navegador? Não é uma '
+                'pasta real do disco: os ficheiros ficam dentro do navegador.',
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Usar armazenamento privado'),
+            ),
+          ],
         ),
       );
+      if (usarPrivado != true) return;
+      try {
+        dirHandle = await BrowserFsInterop.usarStoragePrivado();
+      } catch (e2) {
+        _snack('O armazenamento privado também falhou: $e2');
+        return;
+      }
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Seleção cancelada ou browser não suportado: $e'),
-        ),
-      );
+      _snack('Erro ao selecionar pasta: $e');
+      return;
     }
+
+    final rng = Random.secure();
+    final roomId = 'nas-${rng.nextInt(99999999).toRadixString(36)}';
+    final sessionKey = CryptoP2pService.gerarChaveSessao();
+
+    if (!mounted) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => HostActiveScreen(
+          dirHandle: dirHandle,
+          roomId: roomId,
+          sessionKey: sessionKey,
+          pin: pin,
+        ),
+      ),
+    );
   }
 
   void _entrarManualmente() {
@@ -459,10 +455,6 @@ class HostActiveScreen extends StatefulWidget {
 class _HostActiveScreenState extends State<HostActiveScreen> {
   late final WebNasP2pService _service;
 
-  final List<String> _hostPath = [];
-  int _refreshCounter = 0;
-
-
   String get _deepLink {
     final baseUrl = web.window.location.href.split('#').first.split('?').first;
     return '$baseUrl#s=${widget.roomId}&k=${widget.sessionKey}';
@@ -479,84 +471,28 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
     _service.iniciarHost(widget.dirHandle, widget.pin);
   }
 
+  Future<void> _importar({required bool pasta}) async {
+    final n = pasta
+        ? await BrowserFsInterop.importarPastaParaDisco(widget.dirHandle)
+        : await BrowserFsInterop.importarFicheirosParaDisco(widget.dirHandle);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$n ficheiro(s) importado(s).')),
+    );
+  }
+
   @override
   void dispose() {
     _service.dispose();
     super.dispose();
   }
 
-  Future<void> _criarNovaPastaHost() async {
-    final ctrl = TextEditingController();
-    final nome = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Nova Pasta no Disco Virtual'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'Nome da pasta'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancelar'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Criar'),
-          ),
-        ],
-      ),
-    );
-    if (nome != null && nome.isNotEmpty) {
-      await BrowserFsInterop.criarPasta(widget.dirHandle, _hostPath, nome);
-      if (mounted) setState(() => _refreshCounter++);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          BrowserFsInterop.usandoStoragePrivado
-              ? 'Host Ativo — Disco Virtual (Linux)'
-              : 'Host Ativo — Pasta: ${widget.dirHandle.name}',
-        ),
+        title: Text('Host Ativo — Pasta: ${widget.dirHandle.name}'),
         actions: [
-          if (BrowserFsInterop.usandoStoragePrivado) ...[
-            IconButton(
-              icon: const Icon(Icons.create_new_folder),
-              tooltip: 'Nova Pasta',
-              onPressed: _criarNovaPastaHost,
-            ),
-            IconButton(
-              icon: const Icon(Icons.upload_file),
-              tooltip: 'Importar Ficheiros para esta Pasta',
-              onPressed: () async {
-                final qtd = await BrowserFsInterop.importarFicheirosParaDisco(
-                  widget.dirHandle,
-                  _hostPath,
-                );
-                if (qtd > 0 && mounted) {
-                  setState(() => _refreshCounter++);
-                }
-              },
-            ),
-            IconButton(
-              icon: const Icon(Icons.drive_folder_upload),
-              tooltip: 'Importar Pasta Inteira para esta Pasta',
-              onPressed: () async {
-                final qtd = await BrowserFsInterop.importarPastaParaDisco(
-                  widget.dirHandle,
-                  _hostPath,
-                );
-                if (qtd > 0 && mounted) {
-                  setState(() => _refreshCounter++);
-                }
-              },
-            ),
-          ],
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: FilledButton.icon(
@@ -589,10 +525,44 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                           : Icons.sync),
                       color: _service.bloqueadoPorSeguranca
                           ? Colors.redAccent
-                          : (_service.conectado ? Colors.green : Colors.amber),
+                          : (_service.conectado ? Colors.green : const Color(0xFF38BDF8)),
                     ),
                     label: Text(_service.status),
                   ),
+                  if (BrowserFsInterop.usandoStoragePrivado) ...[
+                    const SizedBox(height: 12),
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          children: [
+                            const Text(
+                              'A partilhar o armazenamento privado do navegador '
+                                  '(não é uma pasta real do disco).',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.orangeAccent),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              children: [
+                                OutlinedButton.icon(
+                                  onPressed: () => _importar(pasta: false),
+                                  icon: const Icon(Icons.upload_file),
+                                  label: const Text('Importar ficheiros'),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed: () => _importar(pasta: true),
+                                  icon: const Icon(Icons.drive_folder_upload),
+                                  label: const Text('Importar pasta'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                   if (_service.tentativasFalhadas > 0 &&
                       !_service.bloqueadoPorSeguranca) ...[
                     const SizedBox(height: 8),
@@ -664,103 +634,6 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                     const SizedBox(height: 6),
                     Text('A transferir: ${_service.ficheiroEmTransferencia}'),
                   ],
-                  if (BrowserFsInterop.usandoStoragePrivado) ...[
-                    const SizedBox(height: 24),
-                    const Divider(),
-                    Text(
-                      _hostPath.isEmpty
-                          ? 'Disco Virtual: / (Raiz)'
-                          : 'Disco Virtual: /${_hostPath.join("/")}',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 8),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 460),
-                      child: Column(
-                        children: [
-                          if (_hostPath.isNotEmpty)
-                            ListTile(
-                              leading: const Icon(Icons.arrow_upward),
-                              title: const Text('.. (Voltar)'),
-                              onTap: () => setState(() => _hostPath.removeLast()),
-                            ),
-                          FutureBuilder<List<DiscoItem>>(
-                            key: ValueKey('${_hostPath.join("/")}_${_refreshCounter}_${_service.revisaoDisco}'),
-                            future: BrowserFsInterop.listarItens(widget.dirHandle, _hostPath),
-                            builder: (context, snapshot) {
-                              if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
-                                return const Padding(
-                                  padding: EdgeInsets.all(12),
-                                  child: CircularProgressIndicator(),
-                                );
-                              }
-                              final itens = snapshot.data ?? [];
-                              if (itens.isEmpty) {
-                                return const Padding(
-                                  padding: EdgeInsets.all(12),
-                                  child: Text(
-                                    'Pasta vazia. Use os botões no topo para importar ou envie pelo telemóvel.',
-                                    style: TextStyle(color: Colors.white54, fontSize: 13),
-                                  ),
-                                );
-                              }
-                              return ListView.builder(
-                                shrinkWrap: true,
-                                physics: const NeverScrollableScrollPhysics(),
-                                itemCount: itens.length,
-                                itemBuilder: (context, index) {
-                                  final item = itens[index];
-                                  return ListTile(
-                                    leading: Icon(
-                                      item.eDiretorio ? Icons.folder : Icons.insert_drive_file,
-                                      color: item.eDiretorio ? Colors.amber : Colors.tealAccent,
-                                    ),
-                                    title: Text(item.nome),
-                                    onTap: item.eDiretorio
-                                        ? () => setState(() => _hostPath.add(item.nome))
-                                        : null,
-                                    trailing: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (!item.eDiretorio)
-                                          IconButton(
-                                            icon: const Icon(Icons.download),
-                                            tooltip: 'Guardar no PC (antiX)',
-                                            onPressed: () =>
-                                                BrowserFsInterop.exportarFicheiroDoDisco(
-                                                  widget.dirHandle,
-                                                  _hostPath,
-                                                  item.nome,
-                                                ),
-                                          ),
-                                        IconButton(
-                                          icon: const Icon(
-                                            Icons.delete_outline,
-                                            color: Colors.redAccent,
-                                          ),
-                                          tooltip: 'Eliminar',
-                                          onPressed: () async {
-                                            await BrowserFsInterop.eliminarItem(
-                                              widget.dirHandle,
-                                              _hostPath,
-                                              item.nome,
-                                            );
-                                            if (mounted) {
-                                              setState(() => _refreshCounter++);
-                                            }
-                                          },
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                },
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
@@ -770,7 +643,6 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
     );
   }
 }
-
 class ClientExplorerScreen extends StatefulWidget {
   final String roomId;
   final String sessionKey;
@@ -807,72 +679,28 @@ class _ClientExplorerScreenState extends State<ClientExplorerScreen> {
     super.dispose();
   }
 
-  Future<void> _fazerUpload() async {
-    final input =
-    web.document.createElement('input') as web.HTMLInputElement;
-    input.type = 'file';
-    input.click();
-
-    input.onChange.listen((_) async {
-      final files = input.files;
-      if (files == null || files.length == 0) return;
-      final file = files.item(0)!;
-      final arrayBuf = await file.arrayBuffer().toDart;
-      final bytes = arrayBuf.toDart.asUint8List();
-      await _service.enviarFicheiroParaHost(
-        file.name,
-        bytes,
-        file.type.isEmpty ? 'application/octet-stream' : file.type,
-      );
-    });
-  }
-
-  Future<void> _fazerUploadPasta() async {
+  void _escolherEEnviar({required bool pasta}) {
     final input = web.HTMLInputElement()
       ..type = 'file'
-      ..setAttribute('webkitdirectory', '')
       ..multiple = true;
+    if (pasta) input.setAttribute('webkitdirectory', '');
 
-    input.onChange.listen((_) async {
-      final files = input.files;
-      if (files == null || files.length == 0) return;
-
-      final basePath = List<String>.from(_service.currentPath);
-      final pastasCriadas = <String>{};
-
-      for (int i = 0; i < files.length; i++) {
-        final file = files.item(i);
-        if (file == null) continue;
-
-        final partes = file.webkitRelativePath.split('/');
-        final nomeFicheiro = partes.last;
-        final subpastas = partes.length > 1
-            ? partes.sublist(0, partes.length - 1)
-            : <String>[];
-
-        final destino = [...basePath];
-        for (final pasta in subpastas) {
-          final chave = '${destino.join("/")}/$pasta';
-          if (!pastasCriadas.contains(chave)) {
-            _service.criarPastaRemotaNoCaminho(destino, pasta);
-            pastasCriadas.add(chave);
-          }
-          destino.add(pasta);
+    input.onChange.listen((_) {
+      final list = input.files;
+      final files = <web.File>[];
+      if (list != null) {
+        for (var i = 0; i < list.length; i++) {
+          final f = list.item(i);
+          if (f != null) files.add(f);
         }
-
-        final arrayBuf = await file.arrayBuffer().toDart;
-        final bytes = arrayBuf.toDart.asUint8List();
-        await _service.enviarFicheiroParaHost(
-          nomeFicheiro,
-          bytes,
-          file.type.isEmpty ? 'application/octet-stream' : file.type,
-          subPath: destino,
-        );
       }
+      if (files.isNotEmpty) _service.enviarFicheirosParaHost(files);
     });
-
     input.click();
   }
+
+  void _fazerUpload() => _escolherEEnviar(pasta: false);
+  void _fazerUploadPasta() => _escolherEEnviar(pasta: true);
 
   Future<void> _dialogNovaPasta() async {
     final ctrl = TextEditingController();
@@ -921,14 +749,14 @@ class _ClientExplorerScreenState extends State<ClientExplorerScreen> {
                 onPressed: _service.conectado ? _dialogNovaPasta : null,
               ),
               IconButton(
+                icon: const Icon(Icons.upload_file),
+                tooltip: 'Enviar Ficheiros para o PC',
+                onPressed: _service.conectado ? _fazerUpload : null,
+              ),
+              IconButton(
                 icon: const Icon(Icons.drive_folder_upload),
                 tooltip: 'Enviar Pasta para o PC',
                 onPressed: _service.conectado ? _fazerUploadPasta : null,
-              ),
-              IconButton(
-                icon: const Icon(Icons.upload_file),
-                tooltip: 'Enviar Ficheiro para o PC',
-                onPressed: _service.conectado ? _fazerUpload : null,
               ),
               IconButton(
                 icon: const Icon(Icons.refresh),
@@ -943,18 +771,18 @@ class _ClientExplorerScreenState extends State<ClientExplorerScreen> {
               Container(
                 width: double.infinity,
                 color: _service.conectado
-                    ? const Color(0xFF065F46) // Verde esmeralda escuro sólido
-                    : const Color(0x28F7C6FF),
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                child: Text(
-                  _service.status,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
+                    ? const Color(0xFF065F46)
+                    : const Color(0xFF1E3A8A),
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                child: Text(_service.status, textAlign: TextAlign.center),
               ),
+              if (_service.ultimoErro != null)
+                Container(
+                  width: double.infinity,
+                  color: const Color(0xFF7F1D1D),
+                  padding: const EdgeInsets.all(8),
+                  child: Text(_service.ultimoErro!, textAlign: TextAlign.center),
+                ),
               if (_service.ficheiroEmTransferencia != null) ...[
                 LinearProgressIndicator(value: _service.transferenciaProgresso),
                 Padding(

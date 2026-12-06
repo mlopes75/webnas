@@ -24,30 +24,46 @@ extension type _IteratorResult(JSObject _) implements JSObject {
   external web.FileSystemHandle? get value;
 }
 
+class SeletorIndisponivel implements Exception {
+  final String detalhe;
+  final bool podeSerCancelamento;
+  SeletorIndisponivel(this.detalhe, {this.podeSerCancelamento = false});
+  @override
+  String toString() => detalhe;
+}
+
 class BrowserFsInterop {
-  /// Indica se está a usar o disco virtual interno do navegador (fallback Linux)
+  /// Indica se está a usar o disco virtual interno do navegador (OPFS).
   static bool usandoStoragePrivado = false;
 
+  /// Abre o seletor nativo de pastas. NÃO faz fallback em silêncio:
+  /// lança [SeletorIndisponivel] para a UI perguntar ao utilizador.
   static Future<web.FileSystemDirectoryHandle> selecionarPasta() async {
-    // 1. Tenta o seletor nativo de pasta
-    if (web.window.has('showDirectoryPicker')) {
-      try {
-        final opts = {'mode': 'readwrite'}.jsify();
-        final handle = await _showDirectoryPicker(opts).toDart;
-        usandoStoragePrivado = false;
-        return handle;
-      } catch (e) {
-        // No Linux/antiX, o Chrome lança AbortError quando o diálogo nativo não abre.
-        // Ignoramos o erro e seguimos diretamente para o fallback OPFS abaixo!
-      }
+    usandoStoragePrivado = false;
+    if (!web.window.has('showDirectoryPicker')) {
+      throw SeletorIndisponivel(
+        'Este navegador não tem showDirectoryPicker.',
+        podeSerCancelamento: true,
+      );
     }
-
-    // 2. Fallback automático (OPFS)
-    usandoStoragePrivado = true;
-    final opfsRoot = await web.window.navigator.storage.getDirectory().toDart;
-    return opfsRoot;
+    try {
+      final opts = {'mode': 'readwrite'}.jsify();
+      return await _showDirectoryPicker(opts).toDart;
+    } catch (e) {
+      final txt = e.toString();
+      // AbortError = cancelado pelo utilizador OU diálogo que não abre (antiX).
+      throw SeletorIndisponivel(
+        txt,
+        podeSerCancelamento: txt.contains('AbortError'),
+      );
+    }
   }
 
+  /// Usa o armazenamento privado do navegador (OPFS) como "pasta" partilhada.
+  static Future<web.FileSystemDirectoryHandle> usarStoragePrivado() async {
+    usandoStoragePrivado = true;
+    return await web.window.navigator.storage.getDirectory().toDart;
+  }
 
   /// Abre o seletor padrão do Linux para o utilizador importar ficheiros para o OPFS
   static Future<int> importarFicheirosParaDisco(
@@ -68,9 +84,15 @@ class BrowserFsInterop {
           if (f != null) files.add(f);
         }
       }
-      completer.complete(files);
+      if (!completer.isCompleted) completer.complete(files);
     });
 
+    input.addEventListener(
+      'cancel',
+      ((web.Event _) {
+        if (!completer.isCompleted) completer.complete(<web.File>[]);
+      }).toJS,
+    );
     input.click();
     final selecionados = await completer.future;
 
@@ -102,9 +124,15 @@ class BrowserFsInterop {
           if (f != null) files.add(f);
         }
       }
-      completer.complete(files);
+      if (!completer.isCompleted) completer.complete(files);
     });
 
+    input.addEventListener(
+      'cancel',
+      ((web.Event _) {
+        if (!completer.isCompleted) completer.complete(<web.File>[]);
+      }).toJS,
+    );
     input.click();
     final selecionados = await completer.future;
 
@@ -149,11 +177,17 @@ class BrowserFsInterop {
 
   static Future<web.FileSystemDirectoryHandle> _resolverSubpasta(
       web.FileSystemDirectoryHandle raiz,
-      List<String> path,
-      ) async {
+      List<String> path, {
+        bool criar = false,
+      }) async {
     var atual = raiz;
     for (final parte in path) {
-      atual = await atual.getDirectoryHandle(parte).toDart;
+      atual = await atual
+          .getDirectoryHandle(
+        parte,
+        web.FileSystemGetDirectoryOptions(create: criar),
+      )
+          .toDart;
     }
     return atual;
   }
@@ -207,7 +241,8 @@ class BrowserFsInterop {
       String nomeFicheiro,
       Uint8List dados,
       ) async {
-    final dir = await _resolverSubpasta(raiz, path);
+    // criar: true -> cria as subpastas em falta (necessário para enviar pastas)
+    final dir = await _resolverSubpasta(raiz, path, criar: true);
     final fileHandle = await dir
         .getFileHandle(nomeFicheiro, web.FileSystemGetFileOptions(create: true))
         .toDart;
