@@ -18,7 +18,6 @@ external web.RTCConfiguration _parseRtcConfig(String jsonStr);
 @JS('navigator.wakeLock.request')
 external JSPromise<JSAny> _requestWakeLock(String type);
 
-
 class WebNasP2pService extends ChangeNotifier {
   static const int _chunkSize = 16 * 1024;
   static const int maxTentativasPin = 3;
@@ -34,6 +33,7 @@ class WebNasP2pService extends ChangeNotifier {
   web.RTCDataChannel? _channel;
   CryptoP2pService? _crypto;
   Timer? _joinRetryTimer;
+  Timer? _disconnectGraceTimer;
 
   web.FileSystemDirectoryHandle? _rootDirHandle;
 
@@ -54,6 +54,14 @@ class WebNasP2pService extends ChangeNotifier {
   int _rxReceivedSize = 0;
   String _rxAction = 'download';
   List<String> _rxTargetPath = <String>[];
+
+  int _revisaoDisco = 0;
+  int get revisaoDisco => _revisaoDisco;
+
+  void _notificarAlteracaoDisco() {
+    _revisaoDisco++;
+    notifyListeners();
+  }
 
   WebNasP2pService({
     required this.roomId,
@@ -77,7 +85,6 @@ class WebNasP2pService extends ChangeNotifier {
     );
     try {
       await _requestWakeLock('screen').toDart;
-      debugPrint('[Energia] Wake Lock ativo — PC não vai suspender.');
     } catch (_) {}
 
     await _ligarMqtt();
@@ -101,7 +108,7 @@ class WebNasP2pService extends ChangeNotifier {
   void _iniciarTentativasReconexaoCliente() {
     _joinRetryTimer?.cancel();
     _joinRetryTimer = Timer.periodic(const Duration(seconds: 3), (t) {
-      if (conectado) {
+      if (conectado && _channel?.readyState == 'open') {
         t.cancel();
       } else if (_peer == null) {
         _enviarSinal({'type': 'join'});
@@ -109,12 +116,11 @@ class WebNasP2pService extends ChangeNotifier {
     });
   }
 
-
   Future<void> _ligarMqtt() async {
     const brokers = [
       ('wss://test.mosquitto.org', 8081),
       ('wss://broker.emqx.io/mqtt', 8084),
-      ('wss://https://hivemq.com/mqtt', 8884),
+      ('wss://https://hivemq.com', 8884),
     ];
 
     Exception? ultimoErro;
@@ -167,7 +173,6 @@ class WebNasP2pService extends ChangeNotifier {
     if (ultimoErro != null) throw ultimoErro;
   }
 
-
   Future<void> _enviarSinal(Map<String, dynamic> payload) async {
     if (_mqtt == null || _crypto == null || bloqueadoPorSeguranca) return;
     payload['sender'] = _clientSenderId;
@@ -203,11 +208,21 @@ class WebNasP2pService extends ChangeNotifier {
     try {
       final type = data['type'];
       if (type == 'join' && isHost) {
-        if (_peer != null) return;
+// Se havia uma ligação antiga morta/fechada, limpa antes de aceitar a nova
+        if (_peer != null) {
+          final st = _peer!.connectionState;
+          if (st == 'failed' || st == 'closed' || _channel?.readyState != 'open') {
+            _limparPeerAtual();
+          } else {
+            return;
+          }
+        }
         tentativasFalhadas = 0;
         await _criarPeer(true);
       } else if (type == 'offer' && !isHost) {
-        if (_peer != null) return;
+        if (_peer != null) {
+          _limparPeerAtual();
+        }
         await _criarPeer(false);
         await _peer!.setRemoteDescription(
           web.RTCSessionDescriptionInit(
@@ -230,12 +245,14 @@ class WebNasP2pService extends ChangeNotifier {
           });
         }
       } else if (type == 'answer' && isHost) {
-        await _peer?.setRemoteDescription(
-          web.RTCSessionDescriptionInit(
-            type: data['sdpType'] as String,
-            sdp: data['sdp'] as String,
-          ),
-        ).toDart;
+        if (_peer != null && _peer!.signalingState == 'have-local-offer') {
+          await _peer!.setRemoteDescription(
+            web.RTCSessionDescriptionInit(
+              type: data['sdpType'] as String,
+              sdp: data['sdp'] as String,
+            ),
+          ).toDart;
+        }
       } else if (type == 'ice' && _peer != null) {
         final candObj = {
           'candidate': data['candidate'],
@@ -250,15 +267,28 @@ class WebNasP2pService extends ChangeNotifier {
     }
   }
 
+  void _limparPeerAtual() {
+    _disconnectGraceTimer?.cancel();
+    try {
+      _channel?.close();
+    } catch (_) {}
+    try {
+      _peer?.close();
+    } catch (_) {}
+    _channel = null;
+    _peer = null;
+  }
+
   Future<void> _criarPeer(bool initiator) async {
     if (_peer != null) return;
 
     try {
-      const stunHost = 'stun.l.google.com';
+      const stunHost = 'https://google.com';
       const turnHost = 'global.relay.metered.ca';
       final cfgJson = json.encode({
         'iceServers': [
           {'urls': 'stun:$stunHost:19302'},
+          {'urls': 'stun:https://google.com'},
           {
             'urls': 'turn:$turnHost:80',
             'username': 'e8dd65b92f62d3e365b807c9',
@@ -272,12 +302,9 @@ class WebNasP2pService extends ChangeNotifier {
         ],
       });
       _peer = web.RTCPeerConnection(_parseRtcConfig(cfgJson));
-      debugPrint('[WebRTC] RTCPeerConnection criado com STUN + TURN!');
     } catch (e) {
-      debugPrint('[WebRTC] Aviso ICE ($e), a usar RTCPeerConnection nativo...');
       _peer = web.RTCPeerConnection();
     }
-
 
     _peer!.onicecandidate = (web.RTCPeerConnectionIceEvent e) {
       final c = e.candidate;
@@ -293,26 +320,24 @@ class WebNasP2pService extends ChangeNotifier {
 
     _peer!.onconnectionstatechange = (web.Event _) {
       final st = _peer?.connectionState ?? '';
-      debugPrint('[WebRTC Nativo] state -> $st');
-      if (st == 'connected') {
+      debugPrint('[WebRTC] connectionState -> $st');
+
+      if (st == 'connected' || st == 'completed') {
+        _disconnectGraceTimer?.cancel();
         _setStatus('Conectado P2P (2FA + AES-256)', online: true);
-      } else if (st == 'failed' || st == 'disconnected' || st == 'closed') {
-        _channel?.close();
-        _peer?.close();
-        _channel = null;
-        _peer = null;
-        if (isHost && !bloqueadoPorSeguranca) {
-          _setStatus(
-            'Telemóvel desligado — A aguardar nova ligação...',
-            online: false,
-          );
-        } else {
-          _setStatus('Ligação perdida — A tentar religar...', online: false);
-          _iniciarTentativasReconexaoCliente();
-        }
+      } else if (st == 'disconnected') {
+// Dá 4 segundos de tolerância antes de derrubar (evita falsos positivos no Windows)
+        _disconnectGraceTimer?.cancel();
+        _disconnectGraceTimer = Timer(const Duration(seconds: 4), () {
+          if (_peer?.connectionState == 'disconnected' ||
+              _peer?.connectionState == 'failed') {
+            _tratarQuedaLigacao();
+          }
+        });
+      } else if (st == 'failed' || st == 'closed') {
+        _tratarQuedaLigacao();
       }
     }.toJS;
-
     if (initiator) {
       _channel = _peer!.createDataChannel(
         'nas-channel',
@@ -340,111 +365,124 @@ class WebNasP2pService extends ChangeNotifier {
       }.toJS;
     }
   }
-
+  void _tratarQuedaLigacao() {
+    _limparPeerAtual();
+    if (isHost && !bloqueadoPorSeguranca) {
+      _setStatus(
+        'Telemóvel desligado — A aguardar nova ligação...',
+        online: false,
+      );
+    } else {
+      _setStatus('Ligação perdida — A tentar religar...', online: false);
+      _iniciarTentativasReconexaoCliente();
+    }
+  }
   void _configurarCanal() {
     _channel!.binaryType = 'arraybuffer';
-
     _channel!.onopen = (web.Event _) {
+      _disconnectGraceTimer?.cancel();
       _setStatus('Disco Virtual Ativo (2FA + AES-256)', online: true);
       if (!isHost) {
-        pedirListaPasta(<String>[]);
+        pedirListaPasta([]);
       }
     }.toJS;
-
-_channel!.onmessage = (web.MessageEvent event) {
-() async {
-
-final rawData = event.data;
-      if (rawData.isA<JSArrayBuffer>()) {
-        final buf = (rawData as JSArrayBuffer).toDart.asUint8List();
-        await _receberBlocoBinario(buf);
-        return;
-      }
-
-      final text = (rawData as JSString).toDart;
-      final msg = json.decode(text) as Map<String, dynamic>;
-
-      if (isHost) {
-        final cmd = msg['cmd'];
-        final path = List<String>.from(msg['path'] ?? []);
-        if (cmd == 'list') {
-          final itens = await BrowserFsInterop.listarItens(_rootDirHandle!, path);
-          _enviarJson({
-            'cmd': 'list_res',
-            'path': path,
-            'itens': itens.map((e) => e.toMap()).toList(),
-          });
-        } else if (cmd == 'get_file') {
-          final nome = msg['nome'] as String;
-          final action = (msg['action'] ?? 'download') as String;
-          final (bytes, mime) =
-          await BrowserFsInterop.lerFicheiro(_rootDirHandle!, path, nome);
-          await _enviarBytesEmBlocos(
+    _channel!.onclose = (web.Event _) {
+      _tratarQuedaLigacao();
+    }.toJS;
+    _channel!.onmessage = (web.MessageEvent event) {
+      () async {
+        final rawData = event.data;
+        if (rawData.isA()) {
+          final buf = (rawData as JSArrayBuffer).toDart.asUint8List();
+          await _receberBlocoBinario(buf);
+          return;
+        }
+        final text = (rawData as JSString).toDart;
+        final msg = json.decode(text) as Map<String, dynamic>;
+        if (isHost) {
+          final cmd = msg['cmd'];
+          final List<String> path =
+          (msg['path'] as List? ?? const []).map((e) => e.toString()).toList();
+          if (cmd == 'list') {
+            final itens =
+                await BrowserFsInterop.listarItens(_rootDirHandle!, path);
+            _enviarJson({
+              'cmd': 'list_res',
+              'path': path,
+              'itens': itens.map((e) => e.toMap()).toList(),
+            });
+          } else if (cmd == 'get_file') {
+            final nome = msg['nome'] as String;
+            final action = (msg['action'] ?? 'download') as String;
+            final (bytes, mime) =
+                await BrowserFsInterop.lerFicheiro(_rootDirHandle!, path, nome);
+            await _enviarBytesEmBlocos(
             nome: nome,
             bytes: bytes,
             mime: mime,
             action: action,
             path: path,
-          );
-        } else if (cmd == 'upload_start') {
-          _iniciarRececaoBinaria(
-            nome: msg['nome'],
-            mime: msg['mime'] ?? 'application/octet-stream',
-            size: msg['size'],
-            action: 'upload',
-            path: path,
-          );
-        } else if (cmd == 'mkdir') {
-          await BrowserFsInterop.criarPasta(_rootDirHandle!, path, msg['nome']);
-          notifyListeners(); // <-- ADICIONAR
-          final itens = await BrowserFsInterop.listarItens(_rootDirHandle!, path);
-          _enviarJson({
-            'cmd': 'list_res',
-            'path': path,
-            'itens': itens.map((e) => e.toMap()).toList(),
-          });
-        } else if (cmd == 'delete') {
-          await BrowserFsInterop.eliminarItem(_rootDirHandle!, path, msg['nome']);
-          notifyListeners(); // <-- ADICIONAR
-          final itens = await BrowserFsInterop.listarItens(_rootDirHandle!, path);
-          _enviarJson({
-            'cmd': 'list_res',
-            'path': path,
-            'itens': itens.map((e) => e.toMap()).toList(),
-          });
+            );
+          } else if (cmd == 'upload_start') {
+            _iniciarRececaoBinaria(
+              nome: msg['nome'],
+              mime: msg['mime'] ?? 'application/octet-stream',
+              size: msg['size'],
+              action: 'upload',
+              path: path,
+            );
+          } else if (cmd == 'mkdir') {
+            await BrowserFsInterop.criarPasta(
+                _rootDirHandle!, path, msg['nome']);
+            _notificarAlteracaoDisco();
+            final itens =
+                await BrowserFsInterop.listarItens(_rootDirHandle!, path);
+            _enviarJson({
+              'cmd': 'list_res',
+              'path': path,
+              'itens': itens.map((e) => e.toMap()).toList(),
+            });
+          } else if (cmd == 'delete') {
+            await BrowserFsInterop.eliminarItem(
+                _rootDirHandle!, path, msg['nome']);
+            _notificarAlteracaoDisco();
+            final itens =
+                await BrowserFsInterop.listarItens(_rootDirHandle!, path);
+            _enviarJson({
+              'cmd': 'list_res',
+              'path': path,
+              'itens': itens.map((e) => e.toMap()).toList(),
+            });
+          }
+        } else {
+          final cmd = msg['cmd'];
+          if (cmd == 'list_res') {
+            currentPath = List.from(msg['path'] ?? []);
+            itensAtuais = (msg['itens'] as List)
+                .map((e) => DiscoItem.fromMap(Map<String, dynamic>.from(e)))
+                .toList();
+            notifyListeners();
+          } else if (cmd == 'file_start') {
+            _iniciarRececaoBinaria(
+              nome: msg['nome'],
+              mime: msg['mime'] ?? 'application/octet-stream',
+              size: msg['size'],
+              action: msg['action'] ?? 'download',
+              path: [],
+            );
+          }
         }
-      } else {
-        final cmd = msg['cmd'];
-        if (cmd == 'list_res') {
-          currentPath = List<String>.from(msg['path'] ?? []);
-          itensAtuais = (msg['itens'] as List)
-              .map((e) => DiscoItem.fromMap(Map<String, dynamic>.from(e)))
-              .toList();
-          notifyListeners();
-        } else if (cmd == 'file_start') {
-          _iniciarRececaoBinaria(
-            nome: msg['nome'],
-            mime: msg['mime'] ?? 'application/octet-stream',
-            size: msg['size'],
-            action: msg['action'] ?? 'download',
-            path: <String>[],
-          );
-        }
-      }
-     }();
+      }();
     }.toJS;
   }
-
   void _enviarJson(Map<String, dynamic> map) {
     if (_channel?.readyState == 'open') {
       _channel!.send(json.encode(map).toJS);
     }
   }
-
-  void pedirListaPasta(List<String> path) {
+  void pedirListaPasta(List path) {
     _enviarJson({'cmd': 'list', 'path': path});
   }
-
   void pedirFicheiro(String nome, {String action = 'download'}) {
     _enviarJson({
       'cmd': 'get_file',
@@ -453,24 +491,20 @@ final rawData = event.data;
       'action': action,
     });
   }
-
   void criarPastaRemota(String nome) {
     _enviarJson({'cmd': 'mkdir', 'path': currentPath, 'nome': nome});
   }
-
   void eliminarRemoto(String nome) {
     _enviarJson({'cmd': 'delete', 'path': currentPath, 'nome': nome});
   }
-
-  void criarPastaRemotaNoCaminho(List<String> path, String nome) {
+  void criarPastaRemotaNoCaminho(List path, String nome) {
     _enviarJson({'cmd': 'mkdir', 'path': path, 'nome': nome});
   }
-
-  Future<void> enviarFicheiroParaHost(
+  Future enviarFicheiroParaHost(
       String nome,
       Uint8List bytes,
       String mime, {
-        List<String>? subPath,
+        List? subPath,
       }) async {
     await _enviarBytesEmBlocos(
       nome: nome,
@@ -480,18 +514,16 @@ final rawData = event.data;
       path: subPath ?? currentPath,
     );
   }
-
-  Future<void> _enviarBytesEmBlocos({
+  Future _enviarBytesEmBlocos({
     required String nome,
     required Uint8List bytes,
     required String mime,
     required String action,
-    required List<String> path,
+    required List path,
   }) async {
     ficheiroEmTransferencia = nome;
     transferenciaProgresso = 0.01;
     notifyListeners();
-
     _enviarJson({
       'cmd': action == 'upload' ? 'upload_start' : 'file_start',
       'nome': nome,
@@ -500,7 +532,6 @@ final rawData = event.data;
       'action': action,
       'path': path,
     });
-
     int offset = 0;
     while (offset < bytes.length) {
       if (_channel == null || _channel!.readyState != 'open') break;
@@ -517,19 +548,16 @@ final rawData = event.data;
       notifyListeners();
       await Future.delayed(const Duration(milliseconds: 2));
     }
-
-
     ficheiroEmTransferencia = null;
     transferenciaProgresso = 0.0;
     notifyListeners();
   }
-
   void _iniciarRececaoBinaria({
     required String nome,
     required String mime,
     required int size,
     required String action,
-    required List<String> path,
+    required List path,
   }) {
     _rxChunks.clear();
     _rxFileName = nome;
@@ -537,19 +565,17 @@ final rawData = event.data;
     _rxExpectedSize = size;
     _rxReceivedSize = 0;
     _rxAction = action;
-    _rxTargetPath = List<String>.from(path);
+    _rxTargetPath = List.from(path);
     ficheiroEmTransferencia = nome;
     transferenciaProgresso = 0.01;
     notifyListeners();
   }
-
-  Future<void> _receberBlocoBinario(Uint8List encryptedChunk) async {
+  Future _receberBlocoBinario(Uint8List encryptedChunk) async {
     final plainChunk = await _crypto!.decifrarBytes(encryptedChunk);
     _rxChunks.add(plainChunk);
     _rxReceivedSize += plainChunk.length;
     transferenciaProgresso = _rxReceivedSize / max(1, _rxExpectedSize);
     notifyListeners();
-
     if (_rxReceivedSize >= _rxExpectedSize && _rxFileName != null) {
       final totalBytes = Uint8List(_rxReceivedSize);
       int pos = 0;
@@ -557,7 +583,6 @@ final rawData = event.data;
         totalBytes.setRange(pos, pos + c.length, c);
         pos += c.length;
       }
-
       if (isHost && _rxAction == 'upload') {
         try {
           await BrowserFsInterop.escreverFicheiro(
@@ -566,9 +591,9 @@ final rawData = event.data;
             _rxFileName!,
             totalBytes,
           );
-          notifyListeners();
-          final itens =
-          await BrowserFsInterop.listarItens(_rootDirHandle!, _rxTargetPath);
+          _notificarAlteracaoDisco();
+          final itens = await BrowserFsInterop.listarItens(
+              _rootDirHandle!, _rxTargetPath);
           _enviarJson({
             'cmd': 'list_res',
             'path': _rxTargetPath,
@@ -586,13 +611,13 @@ final rawData = event.data;
         if (_rxAction == 'open') {
           web.window.open(url, '_blank');
         } else {
-          final anchor = web.document.createElement('a') as web.HTMLAnchorElement;
+          final anchor =
+          web.document.createElement('a') as web.HTMLAnchorElement;
           anchor.href = url;
           anchor.download = _rxFileName!;
           anchor.click();
         }
       }
-
       _rxChunks.clear();
       _rxFileName = null;
       ficheiroEmTransferencia = null;
@@ -600,20 +625,15 @@ final rawData = event.data;
       notifyListeners();
     }
   }
-
   void _setStatus(String novoStatus, {required bool online}) {
     status = novoStatus;
     conectado = online;
     notifyListeners();
   }
-
   void encerrarSessao({bool manterEstadoBloqueio = false}) {
     _joinRetryTimer?.cancel();
-    _channel?.close();
-    _peer?.close();
+    _limparPeerAtual();
     _mqtt?.disconnect();
-    _channel = null;
-    _peer = null;
     _mqtt = null;
     conectado = false;
     if (!manterEstadoBloqueio) {
@@ -621,7 +641,6 @@ final rawData = event.data;
     }
     notifyListeners();
   }
-
   @override
   void dispose() {
     encerrarSessao();

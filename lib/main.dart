@@ -109,6 +109,45 @@ class _HomeScreenState extends State<HomeScreen> {
 
     try {
       final dirHandle = await BrowserFsInterop.selecionarPasta();
+      // Se ativou o Disco Virtual (Linux/antiX) e está vazio, oferece escolha imediata
+      if (BrowserFsInterop.usandoStoragePrivado && mounted) {
+        final existentes = await BrowserFsInterop.listarItens(dirHandle, []);
+        if (existentes.isEmpty && mounted) {
+          final acao = await showDialog<String>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('Disco Virtual (Linux)'),
+              content: const Text(
+                'O teu navegador Linux bloqueou o acesso direto às pastas do sistema.\n'
+                    'Queres escolher ficheiros ou uma pasta do computador para partilhar agora?',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'pular'),
+                  child: const Text('Abrir Vazio'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => Navigator.pop(ctx, 'ficheiros'),
+                  icon: const Icon(Icons.upload_file),
+                  label: const Text('Ficheiros'),
+                ),
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(ctx, 'pasta'),
+                  icon: const Icon(Icons.folder_open),
+                  label: const Text('Escolher Pasta'),
+                ),
+              ],
+            ),
+          );
+
+          if (acao == 'ficheiros') {
+            await BrowserFsInterop.importarFicheirosParaDisco(dirHandle, []);
+          } else if (acao == 'pasta') {
+            await BrowserFsInterop.importarPastaParaDisco(dirHandle, []);
+          }
+        }
+      }
+
       final rng = Random.secure();
       final roomId = 'nas-${rng.nextInt(99999999).toRadixString(36)}';
       final sessionKey = CryptoP2pService.gerarChaveSessao();
@@ -421,6 +460,8 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
   late final WebNasP2pService _service;
 
   final List<String> _hostPath = [];
+  int _refreshCounter = 0;
+
 
   String get _deepLink {
     final baseUrl = web.window.location.href.split('#').first.split('?').first;
@@ -444,6 +485,35 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
     super.dispose();
   }
 
+  Future<void> _criarNovaPastaHost() async {
+    final ctrl = TextEditingController();
+    final nome = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Nova Pasta no Disco Virtual'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Nome da pasta'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Criar'),
+          ),
+        ],
+      ),
+    );
+    if (nome != null && nome.isNotEmpty) {
+      await BrowserFsInterop.criarPasta(widget.dirHandle, _hostPath, nome);
+      if (mounted) setState(() => _refreshCounter++);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -456,6 +526,11 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
         actions: [
           if (BrowserFsInterop.usandoStoragePrivado) ...[
             IconButton(
+              icon: const Icon(Icons.create_new_folder),
+              tooltip: 'Nova Pasta',
+              onPressed: _criarNovaPastaHost,
+            ),
+            IconButton(
               icon: const Icon(Icons.upload_file),
               tooltip: 'Importar Ficheiros para esta Pasta',
               onPressed: () async {
@@ -463,7 +538,9 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                   widget.dirHandle,
                   _hostPath,
                 );
-                if (qtd > 0 && mounted) setState(() {});
+                if (qtd > 0 && mounted) {
+                  setState(() => _refreshCounter++);
+                }
               },
             ),
             IconButton(
@@ -474,7 +551,9 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                   widget.dirHandle,
                   _hostPath,
                 );
-                if (qtd > 0 && mounted) setState(() {});
+                if (qtd > 0 && mounted) {
+                  setState(() => _refreshCounter++);
+                }
               },
             ),
           ],
@@ -606,14 +685,21 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                               onTap: () => setState(() => _hostPath.removeLast()),
                             ),
                           FutureBuilder<List<DiscoItem>>(
+                            key: ValueKey('${_hostPath.join("/")}_${_refreshCounter}_${_service.revisaoDisco}'),
                             future: BrowserFsInterop.listarItens(widget.dirHandle, _hostPath),
                             builder: (context, snapshot) {
+                              if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+                                return const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: CircularProgressIndicator(),
+                                );
+                              }
                               final itens = snapshot.data ?? [];
                               if (itens.isEmpty) {
                                 return const Padding(
                                   padding: EdgeInsets.all(12),
                                   child: Text(
-                                    'Pasta vazia.',
+                                    'Pasta vazia. Use os botões no topo para importar ou envie pelo telemóvel.',
                                     style: TextStyle(color: Colors.white54, fontSize: 13),
                                   ),
                                 );
@@ -633,16 +719,38 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                                     onTap: item.eDiretorio
                                         ? () => setState(() => _hostPath.add(item.nome))
                                         : null,
-                                    trailing: item.eDiretorio
-                                        ? null
-                                        : IconButton(
-                                      icon: const Icon(Icons.download),
-                                      tooltip: 'Guardar no PC (antiX)',
-                                      onPressed: () => BrowserFsInterop.exportarFicheiroDoDisco(
-                                        widget.dirHandle,
-                                        _hostPath,
-                                        item.nome,
-                                      ),
+                                    trailing: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (!item.eDiretorio)
+                                          IconButton(
+                                            icon: const Icon(Icons.download),
+                                            tooltip: 'Guardar no PC (antiX)',
+                                            onPressed: () =>
+                                                BrowserFsInterop.exportarFicheiroDoDisco(
+                                                  widget.dirHandle,
+                                                  _hostPath,
+                                                  item.nome,
+                                                ),
+                                          ),
+                                        IconButton(
+                                          icon: const Icon(
+                                            Icons.delete_outline,
+                                            color: Colors.redAccent,
+                                          ),
+                                          tooltip: 'Eliminar',
+                                          onPressed: () async {
+                                            await BrowserFsInterop.eliminarItem(
+                                              widget.dirHandle,
+                                              _hostPath,
+                                              item.nome,
+                                            );
+                                            if (mounted) {
+                                              setState(() => _refreshCounter++);
+                                            }
+                                          },
+                                        ),
+                                      ],
                                     ),
                                   );
                                 },
