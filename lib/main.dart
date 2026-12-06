@@ -9,6 +9,8 @@ import 'package:web/web.dart' as web;
 import 'services/browser_fs_interop.dart';
 import 'services/crypto_p2p_service.dart';
 import 'services/webnas_p2p_service.dart';
+import 'models/disco_item.dart';
+
 
 void main() {
   runApp(const WebNasApp());
@@ -418,6 +420,8 @@ class HostActiveScreen extends StatefulWidget {
 class _HostActiveScreenState extends State<HostActiveScreen> {
   late final WebNasP2pService _service;
 
+  final List<String> _hostPath = [];
+
   String get _deepLink {
     final baseUrl = web.window.location.href.split('#').first.split('?').first;
     return '$baseUrl#s=${widget.roomId}&k=${widget.sessionKey}';
@@ -444,8 +448,36 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Host Ativo — Pasta: ${widget.dirHandle.name}'),
+        title: Text(
+          BrowserFsInterop.usandoStoragePrivado
+              ? 'Host Ativo — Disco Virtual (Linux)'
+              : 'Host Ativo — Pasta: ${widget.dirHandle.name}',
+        ),
         actions: [
+          if (BrowserFsInterop.usandoStoragePrivado) ...[
+            IconButton(
+              icon: const Icon(Icons.upload_file),
+              tooltip: 'Importar Ficheiros para esta Pasta',
+              onPressed: () async {
+                final qtd = await BrowserFsInterop.importarFicheirosParaDisco(
+                  widget.dirHandle,
+                  _hostPath,
+                );
+                if (qtd > 0 && mounted) setState(() {});
+              },
+            ),
+            IconButton(
+              icon: const Icon(Icons.drive_folder_upload),
+              tooltip: 'Importar Pasta Inteira para esta Pasta',
+              onPressed: () async {
+                final qtd = await BrowserFsInterop.importarPastaParaDisco(
+                  widget.dirHandle,
+                  _hostPath,
+                );
+                if (qtd > 0 && mounted) setState(() {});
+              },
+            ),
+          ],
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: FilledButton.icon(
@@ -553,6 +585,74 @@ class _HostActiveScreenState extends State<HostActiveScreen> {
                     const SizedBox(height: 6),
                     Text('A transferir: ${_service.ficheiroEmTransferencia}'),
                   ],
+                  if (BrowserFsInterop.usandoStoragePrivado) ...[
+                    const SizedBox(height: 24),
+                    const Divider(),
+                    Text(
+                      _hostPath.isEmpty
+                          ? 'Disco Virtual: / (Raiz)'
+                          : 'Disco Virtual: /${_hostPath.join("/")}',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 460),
+                      child: Column(
+                        children: [
+                          if (_hostPath.isNotEmpty)
+                            ListTile(
+                              leading: const Icon(Icons.arrow_upward),
+                              title: const Text('.. (Voltar)'),
+                              onTap: () => setState(() => _hostPath.removeLast()),
+                            ),
+                          FutureBuilder<List<DiscoItem>>(
+                            future: BrowserFsInterop.listarItens(widget.dirHandle, _hostPath),
+                            builder: (context, snapshot) {
+                              final itens = snapshot.data ?? [];
+                              if (itens.isEmpty) {
+                                return const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: Text(
+                                    'Pasta vazia.',
+                                    style: TextStyle(color: Colors.white54, fontSize: 13),
+                                  ),
+                                );
+                              }
+                              return ListView.builder(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                itemCount: itens.length,
+                                itemBuilder: (context, index) {
+                                  final item = itens[index];
+                                  return ListTile(
+                                    leading: Icon(
+                                      item.eDiretorio ? Icons.folder : Icons.insert_drive_file,
+                                      color: item.eDiretorio ? Colors.amber : Colors.tealAccent,
+                                    ),
+                                    title: Text(item.nome),
+                                    onTap: item.eDiretorio
+                                        ? () => setState(() => _hostPath.add(item.nome))
+                                        : null,
+                                    trailing: item.eDiretorio
+                                        ? null
+                                        : IconButton(
+                                      icon: const Icon(Icons.download),
+                                      tooltip: 'Guardar no PC (antiX)',
+                                      onPressed: () => BrowserFsInterop.exportarFicheiroDoDisco(
+                                        widget.dirHandle,
+                                        _hostPath,
+                                        item.nome,
+                                      ),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -619,6 +719,53 @@ class _ClientExplorerScreenState extends State<ClientExplorerScreen> {
     });
   }
 
+  Future<void> _fazerUploadPasta() async {
+    final input = web.HTMLInputElement()
+      ..type = 'file'
+      ..setAttribute('webkitdirectory', '')
+      ..multiple = true;
+
+    input.onChange.listen((_) async {
+      final files = input.files;
+      if (files == null || files.length == 0) return;
+
+      final basePath = List<String>.from(_service.currentPath);
+      final pastasCriadas = <String>{};
+
+      for (int i = 0; i < files.length; i++) {
+        final file = files.item(i);
+        if (file == null) continue;
+
+        final partes = file.webkitRelativePath.split('/');
+        final nomeFicheiro = partes.last;
+        final subpastas = partes.length > 1
+            ? partes.sublist(0, partes.length - 1)
+            : <String>[];
+
+        final destino = [...basePath];
+        for (final pasta in subpastas) {
+          final chave = '${destino.join("/")}/$pasta';
+          if (!pastasCriadas.contains(chave)) {
+            _service.criarPastaRemotaNoCaminho(destino, pasta);
+            pastasCriadas.add(chave);
+          }
+          destino.add(pasta);
+        }
+
+        final arrayBuf = await file.arrayBuffer().toDart;
+        final bytes = arrayBuf.toDart.asUint8List();
+        await _service.enviarFicheiroParaHost(
+          nomeFicheiro,
+          bytes,
+          file.type.isEmpty ? 'application/octet-stream' : file.type,
+          subPath: destino,
+        );
+      }
+    });
+
+    input.click();
+  }
+
   Future<void> _dialogNovaPasta() async {
     final ctrl = TextEditingController();
     final nome = await showDialog<String>(
@@ -666,6 +813,11 @@ class _ClientExplorerScreenState extends State<ClientExplorerScreen> {
                 onPressed: _service.conectado ? _dialogNovaPasta : null,
               ),
               IconButton(
+                icon: const Icon(Icons.drive_folder_upload),
+                tooltip: 'Enviar Pasta para o PC',
+                onPressed: _service.conectado ? _fazerUploadPasta : null,
+              ),
+              IconButton(
                 icon: const Icon(Icons.upload_file),
                 tooltip: 'Enviar Ficheiro para o PC',
                 onPressed: _service.conectado ? _fazerUpload : null,
@@ -684,7 +836,7 @@ class _ClientExplorerScreenState extends State<ClientExplorerScreen> {
                 width: double.infinity,
                 color: _service.conectado
                     ? const Color(0xFF065F46) // Verde esmeralda escuro sólido
-                    : const Color(0x68F5C6FF),
+                    : const Color(0x28F7C6FF),
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                 child: Text(
                   _service.status,

@@ -114,7 +114,7 @@ class WebNasP2pService extends ChangeNotifier {
     const brokers = [
       ('wss://test.mosquitto.org', 8081),
       ('wss://broker.emqx.io/mqtt', 8084),
-      ('wss://https://hivemq.com', 8884),
+      ('wss://https://hivemq.com/mqtt', 8884),
     ];
 
     Exception? ultimoErro;
@@ -396,6 +396,7 @@ final rawData = event.data;
           );
         } else if (cmd == 'mkdir') {
           await BrowserFsInterop.criarPasta(_rootDirHandle!, path, msg['nome']);
+          notifyListeners(); // <-- ADICIONAR
           final itens = await BrowserFsInterop.listarItens(_rootDirHandle!, path);
           _enviarJson({
             'cmd': 'list_res',
@@ -404,6 +405,7 @@ final rawData = event.data;
           });
         } else if (cmd == 'delete') {
           await BrowserFsInterop.eliminarItem(_rootDirHandle!, path, msg['nome']);
+          notifyListeners(); // <-- ADICIONAR
           final itens = await BrowserFsInterop.listarItens(_rootDirHandle!, path);
           _enviarJson({
             'cmd': 'list_res',
@@ -460,17 +462,22 @@ final rawData = event.data;
     _enviarJson({'cmd': 'delete', 'path': currentPath, 'nome': nome});
   }
 
+  void criarPastaRemotaNoCaminho(List<String> path, String nome) {
+    _enviarJson({'cmd': 'mkdir', 'path': path, 'nome': nome});
+  }
+
   Future<void> enviarFicheiroParaHost(
       String nome,
       Uint8List bytes,
-      String mime,
-      ) async {
+      String mime, {
+        List<String>? subPath,
+      }) async {
     await _enviarBytesEmBlocos(
       nome: nome,
       bytes: bytes,
       mime: mime,
       action: 'upload',
-      path: currentPath,
+      path: subPath ?? currentPath,
     );
   }
 
@@ -559,6 +566,7 @@ final rawData = event.data;
             _rxFileName!,
             totalBytes,
           );
+          notifyListeners();
           final itens =
           await BrowserFsInterop.listarItens(_rootDirHandle!, _rxTargetPath);
           _enviarJson({
