@@ -117,10 +117,10 @@ class WebNasP2pService extends ChangeNotifier {
   }
 
   Future<void> _ligarMqtt() async {
-    const brokers = [
+    final brokers = [
       ('wss://test.mosquitto.org', 8081),
       ('wss://broker.emqx.io/mqtt', 8084),
-      ('wss://https://hivemq.com', 8884),
+      ('wss://https://hivemq.com/mqtt', 8884),
     ];
 
     Exception? ultimoErro;
@@ -283,12 +283,13 @@ class WebNasP2pService extends ChangeNotifier {
     if (_peer != null) return;
 
     try {
-      const stunHost = 'https://google.com';
+      final stunHost = 'stun.l.google.com';
+      final stunHost2 = 'stun1.l.google.com';
       const turnHost = 'global.relay.metered.ca';
       final cfgJson = json.encode({
         'iceServers': [
           {'urls': 'stun:$stunHost:19302'},
-          {'urls': 'stun:https://google.com'},
+          {'urls': 'stun:$stunHost2:19302'},
           {
             'urls': 'turn:$turnHost:80',
             'username': 'e8dd65b92f62d3e365b807c9',
