@@ -1,87 +1,36 @@
 import 'dart:convert';
-import 'dart:js_interop';
 import 'dart:math';
 import 'dart:typed_data';
-
-@JS('crypto.subtle')
-external _SubtleCrypto get _subtle;
-
-extension type _SubtleCrypto(JSObject _) implements JSObject {
-  external JSPromise<JSAny> importKey(
-      String format,
-      JSUint8Array keyData,
-      JSAny algorithm,
-      bool extractable,
-      JSArray<JSString> keyUsages,
-      );
-
-  external JSPromise<JSAny> deriveKey(
-      JSAny algorithm,
-      JSAny baseKey,
-      JSAny derivedKeyType,
-      bool extractable,
-      JSArray<JSString> keyUsages,
-      );
-
-  external JSPromise<JSArrayBuffer> encrypt(
-      JSAny algorithm,
-      JSAny key,
-      JSUint8Array data,
-      );
-
-  external JSPromise<JSArrayBuffer> decrypt(
-      JSAny algorithm,
-      JSAny key,
-      JSUint8Array data,
-      );
-}
+import 'package:cryptography/cryptography.dart';
 
 class CryptoP2pService {
-  final JSAny _aesKey;
+  final SecretKey _aesKey;
   static final Random _rng = Random.secure();
+  static final AesGcm _cipher = AesGcm.with256bits();
 
   CryptoP2pService._(this._aesKey);
 
-  /// Gera uma chave de sessão aleatória de 128 bits em Base64URL para o QR Code
   static String gerarChaveSessao() {
     final bytes = Uint8List.fromList(List.generate(16, (_) => _rng.nextInt(256)));
     return base64UrlEncode(bytes).replaceAll('=', '');
   }
 
-  /// Deriva a chave AES-256-GCM juntando: Chave do QR Code + PIN separado + ID da Sala
   static Future<CryptoP2pService> fromCredentials({
     required String sessionKey,
     required String pin,
     required String roomId,
   }) async {
     final segredoCombinado = '$sessionKey:${pin.trim()}';
-    final secretBytes = Uint8List.fromList(utf8.encode(segredoCombinado));
-    final saltBytes = Uint8List.fromList(utf8.encode('webnas-2fa-salt:$roomId'));
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: Hmac.sha256(),
+      iterations: 120000,
+      bits: 256,
+    );
 
-    final baseKey = await _subtle
-        .importKey(
-      'raw',
-      secretBytes.toJS,
-      {'name': 'PBKDF2'}.jsify()!,
-      false,
-      ['deriveKey'.toJS].toJS,
-    )
-        .toDart;
-
-    final aesKey = await _subtle
-        .deriveKey(
-      {
-        'name': 'PBKDF2',
-        'salt': saltBytes.toJS,
-        'iterations': 120000,
-        'hash': 'SHA-256',
-      }.jsify()!,
-      baseKey,
-      {'name': 'AES-GCM', 'length': 256}.jsify()!,
-      false,
-      ['encrypt'.toJS, 'decrypt'.toJS].toJS,
-    )
-        .toDart;
+    final aesKey = await pbkdf2.deriveKey(
+      secretKey: SecretKey(utf8.encode(segredoCombinado)),
+      nonce: utf8.encode('webnas-2fa-salt:$roomId'),
+    );
 
     return CryptoP2pService._(aesKey);
   }
@@ -98,18 +47,18 @@ class CryptoP2pService {
 
   Future<Uint8List> cifrarBytes(Uint8List dados) async {
     final iv = Uint8List.fromList(List.generate(12, (_) => _rng.nextInt(256)));
-    final cipherBuf = await _subtle
-        .encrypt(
-      {'name': 'AES-GCM', 'iv': iv.toJS}.jsify()!,
-      _aesKey,
-      dados.toJS,
-    )
-        .toDart;
+    final secretBox = await _cipher.encrypt(
+      dados,
+      secretKey: _aesKey,
+      nonce: iv,
+    );
 
-    final cipherBytes = cipherBuf.toDart.asUint8List();
-    final resultado = Uint8List(12 + cipherBytes.length);
+    final cipherText = secretBox.cipherText;
+    final macBytes = secretBox.mac.bytes;
+    final resultado = Uint8List(12 + cipherText.length + macBytes.length);
     resultado.setRange(0, 12, iv);
-    resultado.setRange(12, resultado.length, cipherBytes);
+    resultado.setRange(12, 12 + cipherText.length, cipherText);
+    resultado.setRange(12 + cipherText.length, resultado.length, macBytes);
     return resultado;
   }
 
@@ -118,16 +67,20 @@ class CryptoP2pService {
       throw Exception('Pacote cifrado inválido');
     }
     final iv = pacote.sublist(0, 12);
-    final cipherBytes = pacote.sublist(12);
+    final macStart = pacote.length - 16;
+    final cipherText = pacote.sublist(12, macStart);
+    final macBytes = pacote.sublist(macStart);
 
-    final plainBuf = await _subtle
-        .decrypt(
-      {'name': 'AES-GCM', 'iv': iv.toJS}.jsify()!,
-      _aesKey,
-      cipherBytes.toJS,
-    )
-        .toDart;
+    final secretBox = SecretBox(
+      cipherText,
+      nonce: iv,
+      mac: Mac(macBytes),
+    );
 
-    return plainBuf.toDart.asUint8List();
+    final plain = await _cipher.decrypt(
+      secretBox,
+      secretKey: _aesKey,
+    );
+    return Uint8List.fromList(plain);
   }
 }
