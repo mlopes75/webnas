@@ -29,7 +29,7 @@ class BrowserFsInterop {
   static bool usandoStoragePrivado = false;
 
   static Future<web.FileSystemDirectoryHandle> selecionarPasta() async {
-    // 1. Tenta o seletor nativo de pasta (funciona no Windows/macOS ou Linux com flag)
+    // 1. Tenta o seletor nativo de pasta
     if (web.window.has('showDirectoryPicker')) {
       try {
         final opts = {'mode': 'readwrite'}.jsify();
@@ -37,23 +37,17 @@ class BrowserFsInterop {
         usandoStoragePrivado = false;
         return handle;
       } catch (e) {
-        // Se o erro for AbortError, o utilizador clicou em "Cancelar"
-        if (e.toString().contains('AbortError')) rethrow;
-        // Se for SecurityError ou NotSupportedError no Linux, cai para o fallback abaixo
+        // No Linux/antiX, o Chrome lança AbortError quando o diálogo nativo não abre.
+        // Ignoramos o erro e seguimos diretamente para o fallback OPFS abaixo!
       }
     }
 
-    // 2. Fallback para Chrome no Linux / Firefox / Safari:
-    // Usa o Origin Private File System (OPFS), que retorna um FileSystemDirectoryHandle
-    // completo com leitura, escrita, subpastas e eliminação!
+    // 2. Fallback automático (OPFS)
     usandoStoragePrivado = true;
     final opfsRoot = await web.window.navigator.storage.getDirectory().toDart;
-
-    // Opcional: permite ao utilizador importar ficheiros locais para dentro deste disco virtual
-    await _importarFicheirosIniciaisSeVazio(opfsRoot);
-
     return opfsRoot;
   }
+
 
   /// Abre o seletor padrão do Linux para o utilizador importar ficheiros para o OPFS
   static Future<int> importarFicheirosParaDisco(
@@ -151,16 +145,6 @@ class BrowserFsInterop {
       ..download = nomeFicheiro;
     anchor.click();
     web.URL.revokeObjectURL(url);
-  }
-
-
-
-  static Future<void> _importarFicheirosIniciaisSeVazio(
-      web.FileSystemDirectoryHandle root) async {
-    final itens = await listarItens(root, []);
-    if (itens.isEmpty) {
-      await importarFicheirosParaDisco(root);
-    }
   }
 
   static Future<web.FileSystemDirectoryHandle> _resolverSubpasta(
