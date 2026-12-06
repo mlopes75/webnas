@@ -15,11 +15,12 @@ class WebNasP2pService extends ChangeNotifier {
   static const int _chunkSize = 16 * 1024;
   static const int maxTentativasPin = 3;
 
-  static const List<(String, int)> _brokers = [
-    ('broker.emqx.io', 8883),
-    ('https://hivemq.com', 8883),
-    ('test.mosquitto.org', 8883),
+    static const List<(String, int)> _brokers = [
+    ('wss://broker.emqx.io/mqtt', 8084),
+    ('wss://https://hivemq.com/', 8884),
+    ('wss://test.mosquitto.org', 8081),
   ];
+
 
   final String roomId;
   final String sessionKey;
@@ -108,16 +109,17 @@ class WebNasP2pService extends ChangeNotifier {
       _mqtt = null;
     }
 
-    for (final (host, porta) in _brokers) {
+    for (final (url, porta) in _brokers) {
       if (_encerrado) return false;
       try {
-        _setStatusSemMudarConexao('A ligar à sinalização ($host)...');
+        _setStatusSemMudarConexao('A ligar à sinalização...');
         final client = MqttServerClient.withPort(
-          host,
+          url,
           'webnas_linux_$_clientSenderId',
           porta,
         );
-        client.secure = true;
+        client.useWebSocket = true;
+        client.websocketProtocols = MqttClientConstants.protocolsSingleDefault;
         client.setProtocolV311();
         client.keepAlivePeriod = 20;
         client.connectTimeoutPeriod = 5000;
@@ -158,7 +160,7 @@ class WebNasP2pService extends ChangeNotifier {
         );
         return true;
       } catch (e) {
-        debugPrint('[MQTT] Falha em $host:$porta ($e)');
+        debugPrint('[MQTT] Falha em $url:$porta ($e)');
       }
     }
 
