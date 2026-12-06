@@ -1,5 +1,7 @@
 import 'dart:js_interop';
 import 'dart:math';
+import 'dart:js_interop_unsafe';
+
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -112,8 +114,6 @@ class _HomeScreenState extends State<HomeScreen> {
     } on SeletorIndisponivel catch (e) {
       if (!mounted) return;
       if (!e.podeSerCancelamento) {
-        // Ex.: SecurityError ao escolher uma pasta de sistema no Windows
-        // (Documentos, Ambiente de trabalho, raiz do disco...).
         _snack('Não foi possível usar essa pasta: ${e.detalhe}\n'
             'Escolhe uma subpasta normal.');
         return;
@@ -169,24 +169,124 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _entrarManualmente() {
-    final texto = _linkCtrl.text.trim();
-    final pin = _clientPinCtrl.text.trim();
-    final idx = texto.indexOf('#');
-    if (idx == -1 || pin.length < 4) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Cola o link completo e digita o PIN (mín. 4 dígitos).'),
-        ),
-      );
-      return;
+  /// Extrai (roomId, sessionKey) de qualquer formato de link (#s=..., ?s=... ou s=...)
+  (String, String)? _extrairCredenciaisLink(String texto) {
+    final limpo = texto.trim();
+    String queryPart = limpo;
+    final hashIdx = limpo.indexOf('#');
+    final queryIdx = limpo.indexOf('?');
+    if (hashIdx != -1) {
+      queryPart = limpo.substring(hashIdx + 1);
+    } else if (queryIdx != -1) {
+      queryPart = limpo.substring(queryIdx + 1);
     }
-    final params = Uri.splitQueryString(texto.substring(idx + 1));
+    final params = Uri.splitQueryString(queryPart);
     final s = params['s'];
     final k = params['k'];
-    if (s == null || k == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Link inválido.')),
+    if (s != null && s.isNotEmpty && k != null && k.isNotEmpty) {
+      return (s, k);
+    }
+    return null;
+  }
+
+  Future<void> _colarLink() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final texto = data?.text?.trim() ?? '';
+    if (texto.isEmpty) {
+      _snack('A área de transferência está vazia.');
+      return;
+    }
+    setState(() => _linkCtrl.text = texto);
+    final creds = _extrairCredenciaisLink(texto);
+    if (creds != null && _clientPinCtrl.text.trim().length < 4 && mounted) {
+// Se colou o link mas ainda não escreveu o PIN, abre o ecrã de desbloqueio
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ClientUnlockScreen(
+            roomId: creds.$1,
+            sessionKey: creds.$2,
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Usa a câmara + BarcodeDetector nativo do Chrome Android para ler o QR Code
+  Future<void> _lerQrCodeNativo() async {
+    if (!web.window.has('BarcodeDetector')) {
+      _snack('Leitor nativo indisponível neste browser. Usa o botão Colar Link.');
+      return;
+    }
+
+    final input = web.HTMLInputElement()
+      ..type = 'file'
+      ..accept = 'image/*'
+      ..setAttribute('capture', 'environment');
+
+    input.onChange.listen((_) async {
+      final files = input.files;
+      if (files == null || files.length == 0) return;
+      final file = files.item(0)!;
+
+      try {
+        final bitmap = await web.window.createImageBitmap(file).toDart;
+        final ctor = web.window.getProperty<JSFunction>('BarcodeDetector'.toJS);
+        final detector = ctor.callAsConstructor<JSObject>(
+          {'formats': ['qr_code']}.jsify(),
+        );
+        final resPromise =
+        detector.callMethod<JSPromise<JSArray<JSObject>>>('detect'.toJS, bitmap);
+        final barcodes = (await resPromise.toDart).toDart;
+        bitmap.close();
+
+        if (barcodes.isEmpty) {
+          _snack('Nenhum QR Code detetado na foto. Tenta aproximar mais.');
+          return;
+        }
+
+        final rawValue =
+            barcodes.first.getProperty<JSString>('rawValue'.toJS).toDart;
+        setState(() => _linkCtrl.text = rawValue);
+
+        final creds = _extrairCredenciaisLink(rawValue);
+        if (creds == null) {
+          _snack('QR Code lido, mas não é um link WebNAS válido.');
+          return;
+        }
+
+        if (!mounted) return;
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ClientUnlockScreen(
+              roomId: creds.$1,
+              sessionKey: creds.$2,
+            ),
+          ),
+        );
+      } catch (e) {
+        _snack('Não foi possível ler o QR Code: $e');
+      }
+    });
+
+    input.click();
+  }
+
+  void _entrarManualmente() {
+    final creds = _extrairCredenciaisLink(_linkCtrl.text);
+    final pin = _clientPinCtrl.text.trim();
+    if (creds == null) {
+      _snack('Link inválido. Cola o link completo (#s=...&k=...).');
+      return;
+    }
+    if (pin.length < 4) {
+// Se já tem o link mas não pôs o PIN aqui, vai para o ecrã do PIN
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ClientUnlockScreen(
+            roomId: creds.$1,
+            sessionKey: creds.$2,
+          ),
+        ),
       );
       return;
     }
@@ -194,8 +294,8 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => ClientExplorerScreen(
-          roomId: s,
-          sessionKey: k,
+          roomId: creds.$1,
+          sessionKey: creds.$2,
           pin: pin,
         ),
       ),
@@ -291,6 +391,24 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                         const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.tonalIcon(
+                                onPressed: _lerQrCodeNativo,
+                                icon: const Icon(Icons.qr_code_scanner),
+                                label: const Text('Ler QR Code'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              onPressed: _colarLink,
+                              icon: const Icon(Icons.content_paste),
+                              label: const Text('Colar Link'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
                         TextField(
                           controller: _linkCtrl,
                           decoration: const InputDecoration(
@@ -303,7 +421,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           controller: _clientPinCtrl,
                           obscureText: true,
                           decoration: const InputDecoration(
-                            labelText: 'PIN Secreto',
+                            labelText: 'PIN Secreto (opcional se usar ecrã seguinte)',
                             border: OutlineInputBorder(),
                           ),
                         ),
