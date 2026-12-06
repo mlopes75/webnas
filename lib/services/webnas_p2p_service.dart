@@ -15,10 +15,10 @@ class WebNasP2pService extends ChangeNotifier {
   static const int _chunkSize = 16 * 1024;
   static const int maxTentativasPin = 3;
 
-    static const List<(String, int)> _brokers = [
-    ('wss://broker.emqx.io/mqtt', 8084),
-    ('wss://https://hivemq.com/', 8884),
-    ('wss://test.mosquitto.org', 8081),
+  static const List<(String, int)> _brokers = [
+    ('broker.emqx.io', 1883),
+    ('https://hivemq.com', 1883),
+    ('test.mosquitto.org', 1883),
   ];
 
 
@@ -109,28 +109,26 @@ class WebNasP2pService extends ChangeNotifier {
       _mqtt = null;
     }
 
-    for (final (url, porta) in _brokers) {
+    for (final (host, porta) in _brokers) {
       if (_encerrado) return false;
       try {
-        _setStatusSemMudarConexao('A ligar à sinalização...');
+        _setStatusSemMudarConexao('A ligar à sinalização ($host)...');
         final client = MqttServerClient.withPort(
-          url,
+          host,
           'webnas_linux_$_clientSenderId',
           porta,
         );
-        client.useWebSocket = true;
-        client.websocketProtocols = MqttClientConstants.protocolsSingleDefault;
         client.setProtocolV311();
         client.keepAlivePeriod = 20;
         client.connectTimeoutPeriod = 5000;
         client.logging(on: false);
-        client.onBadCertificate = (_) => true;
 
         client.connectionMessage = MqttConnectMessage()
             .withClientIdentifier(client.clientIdentifier)
             .startClean();
 
         await client.connect();
+
         if (client.connectionStatus?.state != MqttConnectionState.connected) {
           continue;
         }
@@ -160,7 +158,7 @@ class WebNasP2pService extends ChangeNotifier {
         );
         return true;
       } catch (e) {
-        debugPrint('[MQTT] Falha em $url:$porta ($e)');
+        debugPrint('[MQTT] Falha em (host, porta)($e)');
       }
     }
 
@@ -270,8 +268,10 @@ class WebNasP2pService extends ChangeNotifier {
     _iceEntrada.clear();
     _iceSaida.clear();
 
-    const stunHost = 'https://google.com';
+    final stunHost = 'stun.l.' + 'google.com';
+    final stunHost2 = 'stun1.l.' + 'google.com';
     const turnHost = 'global.relay.metered.ca';
+
     final peer = await createPeerConnection({
       'iceServers': [
         {'urls': 'stun:$stunHost:19302'},
